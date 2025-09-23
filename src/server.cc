@@ -179,7 +179,7 @@ class RserveServiceImpl final : public CallbackGenericService {
 
     for (int i = 0; i < m_rserve_methods.size(); ++i) {
       if(context->method() == m_rserve_methods.at(i)) {
-        return new RserveReactor(this);
+        return new RserveReactor(this, i);
       }
     }
     // Forward this to the implementation of the base class returning
@@ -189,7 +189,8 @@ class RserveServiceImpl final : public CallbackGenericService {
 
   class RserveReactor : public ServerGenericBidiReactor {
    public:
-    RserveReactor(RserveServiceImpl *service) { 
+    RserveReactor(RserveServiceImpl *service, int method_index) { 
+      m_method_index = method_index;
       m_service = service;
       StartRead(&m_request); 
     }
@@ -199,27 +200,18 @@ class RserveServiceImpl final : public CallbackGenericService {
     Status RserveRequest(REXP& request, REXP* reply) {
       int ret;
       Status result;
-      REXP rx, ocap, call = { XT_NULL, NULL, NULL }, payload[1];
+      REXP rx, *ocap, call = { XT_NULL, NULL, NULL };
       RServe rserve = m_service->m_rserve_queue.pop();
 
-      // Copy gRPC method
-      std::string method("/helloworld.Greeter/SayHello");
-      rexp_copy(&ocap, rlist_get(rserve.methods, (char *)method.c_str()));
-
-      // Copy the request (eliminate this copy...)
-      rexp_copy(payload, &request);
-
       // Create gRPC method call
-      assign_call(&call, &ocap, payload, 1);
+      ocap = rlist_at(rserve.methods, m_method_index);
+      assign_call(&call, ocap, &request, 1);
 
       // Call gRPC method
       if ((ret = rserve_callocap(&rserve.conn, &call, &rx)) != 0) {
         printf("Rserve error: %s\n", rserve_error(ret));
         printf("Failed to return call to OCAP\n");
       }
-
-      // Clear call
-      rexp_clear(&call);
 
       *reply = rx;
 
@@ -280,6 +272,7 @@ class RserveServiceImpl final : public CallbackGenericService {
 
     ByteBuffer m_request;
     ByteBuffer m_response;
+    int m_method_index;
     RserveServiceImpl *m_service;
   };
 
