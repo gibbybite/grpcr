@@ -38,17 +38,17 @@ using grpc::ServerGenericBidiReactor;
 using grpc::Status;
 using grpc::StatusCode;
 
-struct RServe {
+typedef struct RServe {
     RConnection conn;
-    REXP ocaps;
-};
+    RList *methods;
+} RServe;
 
 // Thread-safe queue of Rserve connection objects
 // https://www.geeksforgeeks.org/dsa/implement-thread-safe-queue-in-c/
-class RConnQueue {
+class RServeQueue {
 private:
     // Underlying queue
-    std::queue<RConnection> m_queue;
+    std::queue<RServe> m_queue;
 
     // mutex for thread synchronization
     std::mutex m_mutex;
@@ -58,7 +58,7 @@ private:
 
 public:
     // Pushes an element to the queue
-    void push(RConnection item)
+    void push(RServe item)
     {
         // Acquire lock
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -72,7 +72,7 @@ public:
     }
 
     // Pops an element off the queue
-    RConnection pop()
+    RServe pop()
     {
         // acquire lock
         std::unique_lock<std::mutex> lock(m_mutex);
@@ -82,7 +82,7 @@ public:
                     [this]() { return !m_queue.empty(); });
 
         // retrieve item
-        RConnection item = m_queue.front();
+        RServe item = m_queue.front();
         m_queue.pop();
 
         // return item
@@ -127,27 +127,48 @@ class grpc::SerializationTraits<REXP> {
 class RserveServiceImpl final : public CallbackGenericService {
 
   public:
-  RserveServiceImpl() {
-    std::string server_address("127.0.0.1");
-    RConnection conn;
-    int ret;
+  RserveServiceImpl(char *host, int port) {
+    RServe rserve;
+    REXP call = { XT_NULL, 0, 0 }, ocaps = { XT_NULL, 0, 0 };
+    char *method;
+    int i, ret;
 
-    for (int i = 0; i < 1; ++i) {
-      if ((ret = rserve_connect(&conn, (char *)server_address.c_str(), 6311)) == 0) {
-        printf("Successfully connected to Rserve\n");
-      } else {
+    for (i = 0; i < 1; ++i) {
+      if ((ret = rserve_connect(&rserve.conn, host, port)) != 0) {
         printf("Rserve error: %s\n", rserve_error(ret));
         printf("Failed to estabilish connection\n");
       }
-      m_conn_queue.push(conn);
+
+      // Create call that will return the gRPC methods
+      assign_call(&call, &rserve.conn.capabilities, NULL, 0);
+
+      // Query gRPC service methods
+      if ((ret = rserve_callocap(&rserve.conn, &call, &ocaps)) != 0) {
+        printf("Rserve error: %s\n", rserve_error(ret));
+        printf("Failed to return gRPC methods (OCAPs)\n");
+      }
+
+      // Extract list of methods
+      rserve.methods = (RList *)malloc(sizeof(RList));
+      *rserve.methods = *(RList *)ocaps.data;
+
+      if (i == 0) {
+        for(int j = 0; j < rlist_size(rserve.methods); ++j) {
+          method = rlist_name_at(rserve.methods, j);
+          m_rserve_methods.push_back(std::string(method));
+        }
+      }
+
+      m_rserve_queue.push(rserve);
     }
   }
 
   ~RserveServiceImpl() {
-    RConnection conn;
+    RServe rserve;
     for (int i = 0; i < 1; ++i) {
-      conn = m_conn_queue.pop();
-      rserve_disconnect(&conn);
+      rserve = m_rserve_queue.pop();
+      rserve_disconnect(&rserve.conn);
+      rlist_free(rserve.methods);
       printf("Successfully disconnected from Rserve\n");
     }
   }
@@ -155,14 +176,15 @@ class RserveServiceImpl final : public CallbackGenericService {
   private:
   ServerGenericBidiReactor* CreateReactor(
       GenericCallbackServerContext* context) override {
-    if (context->method() == "/helloworld.Greeter/SayHello") {
-      // Let the Rserve reactor handle this now on
-      return new RserveReactor(this);
-    } else {
-      // Forward this to the implementation of the base class returning
-      // UNIMPLEMENTED.
-      return CallbackGenericService::CreateReactor(context);
+
+    for (int i = 0; i < m_rserve_methods.size(); ++i) {
+      if(context->method() == m_rserve_methods.at(i)) {
+        return new RserveReactor(this);
+      }
     }
+    // Forward this to the implementation of the base class returning
+    // UNIMPLEMENTED.
+    return CallbackGenericService::CreateReactor(context);
   }
 
   class RserveReactor : public ServerGenericBidiReactor {
@@ -175,31 +197,14 @@ class RserveServiceImpl final : public CallbackGenericService {
    private:
     // Call Rserve
     Status RserveRequest(REXP& request, REXP* reply) {
-      RConnection conn = m_service->m_conn_queue.pop();
-
       int ret;
       Status result;
       REXP rx, ocap, call = { XT_NULL, NULL, NULL }, payload[1];
-
-      // Copy Rserve capabilities
-      rexp_copy(&ocap, &conn.capabilities);
-
-      // Create call
-      assign_call(&call, &ocap, NULL, 0);
-
-      // Query gRPC service methods
-      if ((ret = rserve_callocap(&conn, &call, &rx)) != 0) {
-        printf("Rserve error: %s\n", rserve_error(ret));
-        printf("Failed to return call to OCAP\n");
-      }
+      RServe rserve = m_service->m_rserve_queue.pop();
 
       // Copy gRPC method
-      std::string method("helloworld.Greeter/SayHello");
-      rexp_copy(&ocap, rlist_get((RList *)rx.data, (char *)method.c_str()));
-
-      // Clear REXPs
-      rexp_clear(&rx);
-      rexp_clear(&call);
+      std::string method("/helloworld.Greeter/SayHello");
+      rexp_copy(&ocap, rlist_get(rserve.methods, (char *)method.c_str()));
 
       // Copy the request (eliminate this copy...)
       rexp_copy(payload, &request);
@@ -208,7 +213,7 @@ class RserveServiceImpl final : public CallbackGenericService {
       assign_call(&call, &ocap, payload, 1);
 
       // Call gRPC method
-      if ((ret = rserve_callocap(&conn, &call, &rx)) != 0) {
+      if ((ret = rserve_callocap(&rserve.conn, &call, &rx)) != 0) {
         printf("Rserve error: %s\n", rserve_error(ret));
         printf("Failed to return call to OCAP\n");
       }
@@ -218,7 +223,7 @@ class RserveServiceImpl final : public CallbackGenericService {
 
       *reply = rx;
 
-      m_service->m_conn_queue.push(conn);
+      m_service->m_rserve_queue.push(rserve);
 
       return Status::OK;
     }
@@ -280,12 +285,16 @@ class RserveServiceImpl final : public CallbackGenericService {
 
  private:
   absl::Mutex m_mutex;
-  RConnQueue m_conn_queue;
+  std::vector<std::string> m_rserve_methods;
+  RServeQueue m_rserve_queue;
 };
 
 void RunServer(uint16_t port) {
   std::string server_address = absl::StrFormat("0.0.0.0:%d", port);
-  RserveServiceImpl service;
+  std::string rserve_address = std::string("127.0.0.1");
+  int rserve_port = 6311;
+
+  RserveServiceImpl service((char *)rserve_address.c_str(), rserve_port);
   grpc::EnableDefaultHealthCheckService(true);
   ServerBuilder builder;
   // Listen on the given address without any authentication mechanism.

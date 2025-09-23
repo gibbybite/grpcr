@@ -5,7 +5,7 @@ suppressPackageStartupMessages({
   library(Rserve)
 })
 
-RProtoBuf::readProtoFiles("proto/helloworld.proto")
+RProtoBuf::readProtoFiles("inst/helloworld.proto")
 
 services <- list(
   helloworld.Greeter = list(
@@ -22,7 +22,7 @@ rserve_init <- function(services) {
   ocaps <- list()
   for (service in names(services)) {
     for (method in names(services[[service]])) {
-      ocaps[[paste(service, method, sep = "/")]] <-
+      ocaps[[paste0("/", service, "/", method)]] <-
         ocap(services[[service]][[method]])
     }
   }
